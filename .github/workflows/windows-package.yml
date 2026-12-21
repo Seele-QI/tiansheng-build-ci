@@ -1,0 +1,308 @@
+# Windows 完整安装包：在 GitHub 的 windows-latest 上从源码打出 NSIS 安装包（含采集插件和设备授权组件），
+# 再换一台干净的 windows-latest 做静默安装 / 覆盖安装 / 启动 / 卸载实测。
+# - 手动触发（workflow_dispatch）。另外只在推送 ci/windows-package 分支时运行：GitHub 只认默认分支上的
+#   workflow_dispatch，这条流水线合进 main 之前只能靠推这个分支来跑；推 main 不会触发。
+# - 插件仓库是另一个私有仓库，本仓库的 GITHUB_TOKEN 读不到它，也不新建任何令牌：插件源码（git bundle）和
+#   构建要用的 docs 由开发机上传成本仓库一个预发布版本（prerelease）的附件，标明“CI 输入，非正式发布”。
+# - 产物不用 Actions artifact（账号的 artifact 存储额度已被别的仓库占满），而是传到本仓库预发布版本
+#   ci-output-<版本> 的附件，同样标明“CI 产物，非正式发布”，用完可删。
+# - 没有签名证书，也不上传证书：打出来的是未签名安装包。不发布自动更新。
+name: windows-package
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin_input_tag:
+        description: 插件源码输入（本仓库预发布版本的标签）
+        required: true
+        default: ci-input-plugin-c9411e7
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET_REPO: Seele-QI/tiansheng-phone-assistant
+  SOURCE_SHA: 1f2bec0b0d9aabe79803dcc9a47dffbb243af4d0
+  PLUGIN_INPUT_TAG: ${{ inputs.plugin_input_tag || 'ci-input-plugin-c9411e7' }}
+  PLUGIN_BRANCH: feat/douyin-ext-license
+  PLUGIN_VERSION: 1.6.7
+  # APP_VERSION / OUTPUT_TAG 不写死：两个 job 各自从 招财猫手机助手/package.json 读出来（12-17：写死的旧版本号
+  # 让新版本的安装包没传上去，安装实测装的是预发布里的旧包却显示通过）。
+  NODE_VERSION: '24'
+
+jobs:
+  build:
+    name: 构建插件、授权组件和安装包（未签名）
+    # 提交说明里带 [install-test-only] 时跳过构建，只用预发布版本里现有的安装包重跑安装实测（调试实测脚本时省时长）。
+    if: ${{ !contains(github.event.head_commit.message, '[install-test-only]') }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write # 只用来把产物传到本仓库的预发布版本 ci-output-<版本>
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      PYTHONUTF8: '1'
+    outputs:
+      app_version: ${{ steps.version.outputs.app_version }}
+      installer_sha256: ${{ steps.publish.outputs.installer_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Seele-QI/tiansheng-phone-assistant
+          ref: 1f2bec0b0d9aabe79803dcc9a47dffbb243af4d0
+          token: ${{ secrets.TSI_TOKEN }}
+
+      - name: 读取版本号（招财猫手机助手/package.json）
+        id: version
+        run: |
+          $version = (Get-Content 招财猫手机助手/package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "package.json 的版本号无效：$version" }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OUTPUT_TAG=ci-output-$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "app_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "版本 $version，产物放到预发布版本 ci-output-$version"
+
+      - name: 下载插件源码输入（本仓库预发布附件）
+        env:
+          GH_TOKEN: ${{ secrets.TSI_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path ci-input, logs, out | Out-Null
+          gh release download $env:PLUGIN_INPUT_TAG -R $env:TARGET_REPO -D ci-input
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location ci-input
+          foreach ($line in (Get-Content SHA256SUMS.txt | Where-Object { $_ })) {
+            $hash, $name = $line -split '\s+', 2
+            $actual = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $hash) { throw "CI 输入校验失败：$name" }
+            Write-Host "OK $name $hash"
+          }
+          Pop-Location
+          git clone --branch $env:PLUGIN_BRANCH ci-input/tk-collector.bundle tk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C tk log -1 --format='plugin commit %H %s' | Tee-Object -FilePath logs/plugin-source.txt
+          tar -xzf ci-input/plugin-docs.tar.gz -C tk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            tk/package-lock.json
+            招财猫手机助手/package-lock.json
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 插件：npm ci 和 build:full-uat
+        working-directory: tk
+        run: |
+          npm ci 2>&1 | Tee-Object -FilePath ../logs/plugin-npm-ci.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build:full-uat 2>&1 | Tee-Object -FilePath ../logs/plugin-build-full-uat.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Get-Content dist/full-uat/manifest.json -Raw | ConvertFrom-Json).version
+          if ($version -ne $env:PLUGIN_VERSION) { throw "插件版本是 $version，应为 $env:PLUGIN_VERSION" }
+
+      - name: 授权组件：build-component.mjs（含自检）
+        working-directory: tk
+        run: |
+          $env:ZCM_DOTNET = (Get-Command dotnet).Source
+          dotnet --info 2>&1 | Out-File ../logs/dotnet-info.log
+          node licensing/build-component.mjs 2>&1 | Tee-Object -FilePath ../logs/license-build-component.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: 授权组件：package-release.mjs（正式配置，非 pilot）
+        working-directory: tk
+        run: |
+          # 正式部署配置：与 pilot 同一服务器地址和公钥，stage 改成 production（package-release.mjs 只把 'pilot' 当试点）。
+          $config = Join-Path $env:RUNNER_TEMP 'deployment-production.public.json'
+          node -e "const fs=require('fs'),c=JSON.parse(fs.readFileSync('licensing/deployment-pilot.public.json','utf8'));c.stage='production';fs.writeFileSync(process.argv[1],JSON.stringify(c,null,2)+'\n');const k=require('crypto').createPublicKey(c.serverPublicKey).export({type:'spki',format:'der'});console.log('server public key spki sha256 '+require('crypto').createHash('sha256').update(k).digest('hex'))" $config 2>&1 | Tee-Object -FilePath ../logs/license-package-release.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node licensing/package-release.mjs $config 2>&1 | Tee-Object -FilePath ../logs/license-package-release.log -Append
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $out = Join-Path (Split-Path -Parent (Resolve-Path .)) "招财猫设备授权交付\zcm-license-$env:PLUGIN_VERSION"
+          if (-not (Test-Path -LiteralPath (Join-Path $out '设备授权组件\deployment.json'))) { throw "没有找到 $out" }
+          Copy-Item -LiteralPath $config -Destination ../logs/
+          Get-Content -LiteralPath (Join-Path $out '设备授权组件\deployment.json')
+          Get-Content -LiteralPath (Join-Path $out '设备授权组件\component-build.json') | Tee-Object -FilePath ../logs/component-build.json
+          "LICENSE_DIR=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 主程序：npm ci
+        working-directory: 招财猫手机助手
+        run: |
+          npm ci 2>&1 | Tee-Object -FilePath ../logs/app-npm-ci.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Electron 44 不再在 npm ci 时自动下载二进制，要显式运行它自带的 install.js（electronDist 指向 node_modules/electron/dist）。
+          node node_modules/electron/install.js 2>&1 | Tee-Object -FilePath ../logs/app-electron-install.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path node_modules/electron/dist/electron.exe)) { throw 'node_modules/electron/dist/electron.exe 不存在' }
+
+      - name: 主程序：Python 环境（.venv，按锁文件）
+        working-directory: 招财猫手机助手
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip 2>&1 | Out-Null
+          .\.venv\Scripts\python.exe -m pip install -r python/requirements.lock.txt 2>&1 | Tee-Object -FilePath ../logs/app-pip-install.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe --version | Tee-Object -FilePath ../logs/app-python-version.log
+
+      - name: 主程序：取 go-ios、OCR 模型、开发者镜像、许可证（本项目已签名发布的更新，逐个核对 SHA-256）
+        working-directory: 招财猫手机助手
+        run: |
+          node --import tsx ../.github/scripts/fetch-runtime-inputs.ts 2>&1 | Tee-Object -FilePath ../logs/app-runtime-inputs.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: 主程序：PyInstaller 打 phone-worker（含冻结自检）
+        working-directory: 招财猫手机助手
+        run: |
+          # 干净检出里没有 resources\python（不入库），脚本用 Directory.Move 放执行器，要求上级目录已存在。
+          New-Item -ItemType Directory -Force -Path resources\python | Out-Null
+          pwsh -NoProfile -File scripts/build-phone-worker.ps1 2>&1 | Tee-Object -FilePath ../logs/app-build-phone-worker.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: 主程序：npm run package（stage:plugin → build → electron-builder → verify-directory）
+        working-directory: 招财猫手机助手
+        env:
+          # electron-builder 在 CI 里会“隐式发布”：只要有 GH_TOKEN/GITHUB_TOKEN 就会往 GitHub 发版。这里显式置空，确保不发布任何东西。
+          GH_TOKEN: ''
+          GITHUB_TOKEN: ''
+        run: |
+          $env:ZCM_PLUGIN_DIR = Join-Path $env:GITHUB_WORKSPACE 'tk\dist\full-uat'
+          $env:ZCM_LICENSE_DIR = Join-Path $env:LICENSE_DIR '设备授权组件'
+          npm run package 2>&1 | Tee-Object -FilePath ../logs/app-package.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item resources/provenance.json ../logs/provenance-built.json
+          Copy-Item .test-artifacts/runtime-inputs.json ../logs/ -ErrorAction SilentlyContinue
+
+      - name: 把产物传到预发布版本（CI 产物，非正式发布）
+        id: publish
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.TSI_TOKEN }}
+        run: |
+          $notes = "GitHub Actions 打出的 CI 产物，**不是正式发布**，未签名，仅供内部下载验收；不会推给自动更新。用完可以删除。`n`n最近一次运行：$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID（提交 $env:SOURCE_SHA）"
+          if (-not $env:APP_VERSION) { Write-Host '::error::没有读到版本号（读取版本号那一步没跑成）'; exit 1 }
+          gh release view $env:OUTPUT_TAG -R $env:TARGET_REPO 2>$null | Out-Null
+          if ($LASTEXITCODE) {
+            gh release create $env:OUTPUT_TAG -R $env:TARGET_REPO --prerelease --target $env:SOURCE_SHA --title "CI 产物，非正式发布：$env:APP_VERSION 未签名安装包" --notes $notes
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } else {
+            gh release edit $env:OUTPUT_TAG -R $env:TARGET_REPO --prerelease --notes $notes
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            # 同名预发布里可能还留着以前打出的附件（12-17：同名预发布里留着另一条分支用旧插件打的产物）：先全部删掉，只留本次的。
+            $old = @(gh release view $env:OUTPUT_TAG -R $env:TARGET_REPO --json assets --jq '.assets[].name')
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            foreach ($name in @($old | Where-Object { $_ })) {
+              Write-Host "删除旧附件 $name"
+              gh release delete-asset $env:OUTPUT_TAG $name -R $env:TARGET_REPO --yes
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
+          $assets = @()
+          $built = @(Get-ChildItem 招财猫手机助手/release -Filter '*-Setup.exe' -ErrorAction SilentlyContinue)
+          "release 目录里的安装包：$(@($built | ForEach-Object Name) -join ', ')" | Tee-Object -FilePath logs/app-installer.txt
+          $installer = Get-ChildItem 招财猫手机助手/release -Filter "*-$env:APP_VERSION-Setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($installer) {
+            $sha = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLower()
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            "$($installer.Name) $($installer.Length) bytes sha256 $sha Authenticode=$($signature.Status)" | Tee-Object -FilePath logs/app-installer.txt -Append
+            # 附件名只用 ASCII（GitHub 会改掉中文文件名），下载后改回原名。
+            Copy-Item -LiteralPath $installer.FullName -Destination "out/tiansheng-$env:APP_VERSION-Setup.exe"
+            $assets += "out/tiansheng-$env:APP_VERSION-Setup.exe"
+            "$sha  tiansheng-$env:APP_VERSION-Setup.exe run=$env:GITHUB_RUN_ID commit=$env:SOURCE_SHA" | Out-File -FilePath out/installer-sha256.txt -Encoding ascii
+            $assets += 'out/installer-sha256.txt'
+            "installer_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          if ($env:LICENSE_DIR -and (Test-Path -LiteralPath $env:LICENSE_DIR)) {
+            Compress-Archive -Path $env:LICENSE_DIR -DestinationPath "out/license-delivery-$env:PLUGIN_VERSION.zip" -Force
+            $assets += "out/license-delivery-$env:PLUGIN_VERSION.zip"
+          }
+          Compress-Archive -Path logs/* -DestinationPath out/logs-build.zip -Force
+          $assets += 'out/logs-build.zip'
+          gh release upload $env:OUTPUT_TAG -R $env:TARGET_REPO --clobber @assets
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # 日志先传上去好排查；没有本版本的安装包就判失败，绝不让安装实测去装预发布里别的包。
+          if (-not $installer) { Write-Host "::error::没有找到 $env:APP_VERSION 的安装包（招财猫手机助手/release/*-$env:APP_VERSION-Setup.exe）"; exit 1 }
+
+  install-test:
+    name: 安装实测（干净的 windows-latest）
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && contains(github.event.head_commit.message, '[install-test-only]'))) }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # 下载安装包、把实测日志传回同一个预发布版本
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Seele-QI/tiansheng-phone-assistant
+          ref: 1f2bec0b0d9aabe79803dcc9a47dffbb243af4d0
+          token: ${{ secrets.TSI_TOKEN }}
+          sparse-checkout: |
+            /.github/
+            /招财猫手机助手/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: 读取版本号（招财猫手机助手/package.json），必须和构建的一致
+        run: |
+          $version = (Get-Content 招财猫手机助手/package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "package.json 的版本号无效：$version" }
+          $built = '${{ needs.build.outputs.app_version }}'
+          if ($built -and $built -ne $version) { throw "构建出的版本是 $built，本次检出的是 $version" }
+          if (-not $built) { Write-Host "本次没有构建（[install-test-only]），按检出的 $version 取预发布版本里的安装包" }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OUTPUT_TAG=ci-output-$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "安装实测版本 $version，安装包取自预发布版本 ci-output-$version"
+
+      - name: 下载本次打出的安装包并核对 SHA-256
+        env:
+          GH_TOKEN: ${{ secrets.TSI_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path installer, logs | Out-Null
+          gh release download $env:OUTPUT_TAG -R $env:TARGET_REPO -p "tiansheng-$env:APP_VERSION-Setup.exe" -D installer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $file = Get-Item "installer/tiansheng-$env:APP_VERSION-Setup.exe"
+          $sha = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLower()
+          $expected = '${{ needs.build.outputs.installer_sha256 }}'
+          if (-not $expected) {
+            gh release download $env:OUTPUT_TAG -R $env:TARGET_REPO -p installer-sha256.txt -D installer
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $line = Get-Content installer/installer-sha256.txt -Raw
+            Write-Host "本次没有构建，用预发布版本里现有的安装包：$line"
+            $expected = ($line -split '\s+')[0]
+          }
+          if ($sha -ne $expected) { throw "下载的安装包和构建记录不一致：$sha" }
+          Rename-Item -LiteralPath $file.FullName -NewName "天晟智拓-$env:APP_VERSION-Setup.exe"
+
+      - name: 静默安装、覆盖安装、启动、卸载
+        run: |
+          $installer = Get-ChildItem installer -Filter '*-Setup.exe' | Select-Object -First 1
+          ./.github/scripts/install-test.ps1 -Installer $installer.FullName -AppVersion $env:APP_VERSION -LogDir "$env:GITHUB_WORKSPACE/logs" *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/install-test-console.log"
+          $code = $LASTEXITCODE
+          Copy-Item "$env:RUNNER_TEMP/install-test-console.log" logs/
+          exit $code
+
+      - name: 把实测日志传到预发布版本
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.TSI_TOKEN }}
+        run: |
+          Compress-Archive -Path logs/* -DestinationPath logs-install-test.zip -Force
+          gh release upload $env:OUTPUT_TAG -R $env:TARGET_REPO --clobber logs-install-test.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
